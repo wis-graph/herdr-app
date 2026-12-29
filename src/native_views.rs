@@ -134,10 +134,22 @@ impl ComponentMaterializer for Native {
     }
 }
 
+/// The web page inside the element tracking `frame`, as of the last drawn frame: what takes the
+/// keyboard when that element has it.
+pub fn page_within(frame: &gpui::FocusHandle, window: &gpui::Window, cx: &gpui::App) -> Option<gpui::FocusHandle> {
+    #[cfg(target_os = "macos")]
+    return mac::page_within(frame, window, cx);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (frame, window, cx);
+        None
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod mac {
     use super::Spec;
-    use gpui::{AnyElement, App, IntoElement as _, ParentElement as _, Refineable as _, Styled as _, div};
+    use gpui::{AnyElement, App, Focusable as _, InteractiveElement as _, IntoElement as _, KeyDownEvent, ParentElement as _, Refineable as _, Styled as _, div};
     use herdr_shell::MaterializeRequest;
     use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
     use std::{cell::{Cell, RefCell}, collections::HashMap, ffi::c_void, ptr::NonNull};
@@ -177,6 +189,9 @@ mod mac {
                 None => {
                     if matches!(spec, Spec::Surface(_)) {
                         frames::listen(cx);
+                    } else {
+                        // The overlay can find the page in the focus tree after its first frame.
+                        window.on_next_frame(|window, _| window.refresh());
                     }
                     attach(key.clone(), make_view(&spec)?, window, cx)?
                 }
@@ -189,7 +204,47 @@ mod mac {
             })?;
             Ok(native)
         })?;
+        if matches!(spec, Spec::Web(_)) {
+            wrapper = wrapper.on_key_down(move |event, _, cx| {
+                if edit(&key, event) {
+                    cx.stop_propagation();
+                }
+            });
+        }
         Ok(wrapper.child(native).into_any_element())
+    }
+
+    /// The editing keys a page leaves to the app, which macOS sends from an Edit menu. Herdr's menu
+    /// has only Copy and Paste, so the others are done here. True when `event` was one of them.
+    fn edit(key: &str, event: &KeyDownEvent) -> bool {
+        let stroke = &event.keystroke;
+        let held = stroke.modifiers;
+        if !held.platform || held.control || held.alt {
+            return false;
+        }
+        let Some(view) = SLOTS.with_borrow(|slots| slots.get(key).map(|slot| slot.view.clone())) else { return false };
+        let nobody: *mut AnyObject = std::ptr::null_mut();
+        // SAFETY: plain AppKit calls on a live WKWebView, on the main thread.
+        unsafe {
+            let undo: *mut AnyObject = msg_send![&*view, undoManager];
+            match (stroke.key.as_str(), held.shift) {
+                ("a", false) => { let _: () = msg_send![&*view, selectAll: nobody]; }
+                ("x", false) => { let _: () = msg_send![&*view, cut: nobody]; }
+                ("z", false) if !undo.is_null() => { let _: () = msg_send![undo, undo]; }
+                ("z", true) if !undo.is_null() => { let _: () = msg_send![undo, redo]; }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    pub(super) fn page_within(frame: &gpui::FocusHandle, window: &gpui::Window, cx: &App) -> Option<gpui::FocusHandle> {
+        SLOTS.with_borrow(|slots| {
+            slots.iter()
+                .filter(|(key, slot)| key.starts_with("web:") && slot.window == window.window_handle())
+                .map(|(_, slot)| slot.native.focus_handle(cx))
+                .find(|page| frame.contains(page, window))
+        })
     }
 
     /// The view already attached to this window under `key`.
@@ -204,6 +259,11 @@ mod mac {
         let native = unsafe { gpui::NativeView::new(pointer, window, cx) }?;
         // Shown for the frame or two the view trails its element after a move or resize.
         native.set_background(crate::settings::color("background"), cx);
+        if key.starts_with("web:") {
+            // Give Herdr shortcuts priority over the page, as in a terminal.
+            native.reserve_action::<herdr_shell::action::ShellAction>();
+            native.reserve_action::<crate::keys::CommandBinding>();
+        }
         SLOTS.with_borrow_mut(|slots| {
             let owners = slots.get(&key).map_or(0, |old| old.owners);
             tracing::debug!("native view attached: {key}");
@@ -257,6 +317,10 @@ mod mac {
                     let view: Retained<AnyObject> = msg_send![class, new];
                     // Pinch zooms the page, as in Safari (off by default in a bare web view).
                     let _: () = msg_send![&*view, setAllowsMagnification: true];
+                    // Tab goes through buttons and links too, not only text fields.
+                    let configuration: *mut AnyObject = msg_send![&*view, configuration];
+                    let preferences: *mut AnyObject = msg_send![configuration, preferences];
+                    let _: () = msg_send![preferences, setTabFocusesLinks: true];
                     let request: *mut AnyObject = msg_send![class!(NSURLRequest), requestWithURL: address];
                     let _: *mut AnyObject = msg_send![&*view, loadRequest: request];
                     Ok(view)

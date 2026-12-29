@@ -6170,6 +6170,13 @@ impl Render for AppWindow {
             self.synced_model_pane = self.model.focused_pane();
             self.publish(cx);
         }
+        // An overlay's frame has the keyboard until something in it takes it: a web page does at once.
+        if let Some(o) = self.overlays.iter().rev().find(|o| o.kind.modal_keys())
+            && o.focus.is_focused(window)
+            && let Some(page) = crate::native_views::page_within(&o.focus, window, cx)
+        {
+            page.focus(window, cx);
+        }
         self.publish_focused_selection(window, cx);
         self.tick_floats(window);
         self.apply_titlebar(window);
